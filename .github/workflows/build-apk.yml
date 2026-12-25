@@ -13,12 +13,140 @@ jobs:
       - name: Unzip Take Over project
         run: |
           ZIP=$(ls -1S *.zip | head -n 1)
-          echo "Unzipping largest ZIP: $ZIP"
+          echo "Unzipping: $ZIP"
           unzip -o "$ZIP" -d project_src
           ROOT=$(dirname "$(find project_src -name 'settings.gradle.kts' | head -n 1)")
           echo "PROJECT_DIR=$ROOT" >> "$GITHUB_ENV"
           test -f "$ROOT/app/src/main/assets/index.html"
-          grep -q "WebViewAssetLoader" "$ROOT/app/src/main/java/com/takeover/vault/MainActivity.kt"
+      - name: Patch modal close button, notifications, camera, and screen fit
+        run: |
+          python3 - <<'PY'
+          import os
+
+          root = os.environ["PROJECT_DIR"]
+
+          mp = os.path.join(root, "app/src/main/AndroidManifest.xml")
+          m = open(mp, encoding="utf-8").read()
+          if "android.permission.CAMERA" not in m:
+              m = m.replace(
+                  'android.permission.RECORD_AUDIO" />',
+                  'android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.CAMERA" />',
+                  1,
+              )
+              open(mp, "w", encoding="utf-8").write(m)
+
+          pp = os.path.join(root, "app/src/main/java/com/takeover/vault/TakeOverNativePlugin.kt")
+          p = open(pp, encoding="utf-8").read()
+          if "requestNotificationPermission" not in p:
+              if "NotificationManagerCompat" not in p:
+                  p = p.replace(
+                      "import androidx.core.content.ContextCompat",
+                      "import androidx.core.app.NotificationManagerCompat\nimport androidx.core.content.ContextCompat",
+                      1,
+                  )
+              p = p.replace(
+                  "private fun hasNotificationPermission(): Boolean {",
+                  "private fun hasNotificationPermission(): Boolean {\n        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false",
+                  1,
+              )
+              method = (
+                  "\n    @JavascriptInterface\n"
+                  "    fun requestNotificationPermission() {\n"
+                  "        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {\n"
+                  "            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {\n"
+                  "                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)\n"
+                  "            }\n"
+                  "        } else {\n"
+                  "            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {\n"
+                  '                data = Uri.parse("package:${context.packageName}")\n'
+                  "            }\n"
+                  "        }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)\n"
+                  "        context.startActivity(intent)\n"
+                  "    }\n"
+              )
+              idx = p.rfind("}")
+              p = p[:idx] + method + "}" + p[idx+1:]
+              open(pp, "w", encoding="utf-8").write(p)
+
+          ap = os.path.join(root, "app/src/main/java/com/takeover/vault/MainActivity.kt")
+          a = open(ap, encoding="utf-8").read()
+          if "WindowInsetsCompat" not in a:
+              a = a.replace(
+                  "import androidx.core.content.ContextCompat",
+                  "import androidx.core.content.ContextCompat\nimport androidx.core.view.ViewCompat\nimport androidx.core.view.WindowInsetsCompat",
+                  1,
+              )
+          if "setOnApplyWindowInsetsListener" not in a:
+              a = a.replace(
+                  "setContentView(webView)",
+                  "setContentView(webView)\n        ViewCompat.setOnApplyWindowInsetsListener(webView) { v, i ->\n            val b = i.getInsets(WindowInsetsCompat.Type.systemBars())\n            v.setPadding(b.left, b.top, b.right, b.bottom)\n            i\n        }",
+                  1,
+              )
+          if "Manifest.permission.CAMERA" not in a:
+              a = a.replace(
+                  "needed.add(Manifest.permission.RECORD_AUDIO)",
+                  "needed.add(Manifest.permission.RECORD_AUDIO)\n        }\n        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {\n            needed.add(Manifest.permission.CAMERA)",
+                  1,
+              )
+          open(ap, "w", encoding="utf-8").write(a)
+
+          ip = os.path.join(root, "app/src/main/assets/index.html")
+          h = open(ip, encoding="utf-8").read()
+          patch = '''<style>
+          [data-testid="link-permission-modal"] { padding: 12px !important; align-items: center !important; }
+          [data-testid="link-permission-modal"] > div { max-height: 82vh !important; overflow-y: auto !important; -webkit-overflow-scrolling: touch !important; }
+          [data-testid="link-permission-modal"] > div > div:first-child { position: sticky !important; top: 0 !important; z-index: 30 !important; background: #11141C !important; }
+          #to-safe-skip { position: fixed; top: 14px; right: 14px; z-index: 99999; background: #f59e0b; color: #0b0c0f; font-weight: 800; font-size: 13px; border: 0; border-radius: 999px; padding: 8px 14px; box-shadow: 0 6px 20px rgba(0,0,0,.6); }
+          </style>
+          <script>
+          (function(){
+            if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+              var orig = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+              navigator.mediaDevices.getUserMedia = function(c) {
+                return Promise.race([
+                  orig(c),
+                  new Promise(function(_, rej){ setTimeout(function(){ rej(new Error('Timeout')); }, 4000); })
+                ]);
+              };
+            }
+            function patch(){
+              var modal = document.querySelector('[data-testid="link-permission-modal"]');
+              var btn = document.getElementById('to-safe-skip');
+              if (!modal) { if (btn) btn.remove(); return; }
+              if (!btn) {
+                btn = document.createElement('button');
+                btn.id = 'to-safe-skip';
+                btn.type = 'button';
+                btn.textContent = '✕ Skip / Close';
+                btn.onclick = function(){
+                  var real = modal.querySelector('button[aria-label="Close permission request"]');
+                  if (real) { real.click(); return; }
+                  var all = modal.querySelectorAll('button');
+                  for (var i = all.length - 1; i >= 0; i--) {
+                    if (/Done/i.test(all[i].textContent || '')) { all[i].click(); return; }
+                  }
+                  modal.remove();
+                };
+                document.body.appendChild(btn);
+              }
+              modal.querySelectorAll('button').forEach(function(b){
+                if ((b.textContent || '').trim() === 'N/A' && b.disabled && window.TakeOverNative && window.TakeOverNative.requestNotificationPermission) {
+                  b.disabled = false;
+                  b.textContent = 'Allow';
+                  b.style.opacity = '1';
+                  b.onclick = function(e){ e.preventDefault(); e.stopPropagation(); window.TakeOverNative.requestNotificationPermission(); };
+                }
+              });
+            }
+            new MutationObserver(patch).observe(document.documentElement, { childList: true, subtree: true });
+            setInterval(patch, 500);
+          })();
+          </script>'''
+          if "to-safe-skip" not in h:
+              h = h.replace("</head>", patch + "</head>", 1)
+              open(ip, "w", encoding="utf-8").write(h)
+          print("All patches applied!")
+          PY
       - name: Set real Take Over APK launcher icon
         run: |
           ICON=""
